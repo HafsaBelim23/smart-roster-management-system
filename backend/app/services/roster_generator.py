@@ -232,91 +232,273 @@ def select_employee(
 
     return candidates[0][0]
 
+
 def generate_monthly_roster(
     db: Session,
     year: int,
     month: int
 ):
     """
-    Generate a monthly roster for all brand-processes.
+    Generate a monthly roster using preloaded database data.
+    This reduces repeated database queries during generation.
     """
 
     dates = get_dates_in_month(year, month)
 
+    if not dates:
+        return 0, [], 0
+
+    first_day = dates[0]
+    last_day = dates[-1]
+
+    # 1. Load all required data once
+    employees = db.query(Employee).all()
     brand_processes = db.query(BrandProcess).all()
+
+    assignments = db.query(Assignment).filter(
+        Assignment.is_active == True
+    ).all()
+
+    weekly_offs = db.query(EmployeeWeeklyOff).all()
+
+    approved_leaves = db.query(Leave).filter(
+        Leave.status == "approved",
+        Leave.start_date <= last_day,
+        Leave.end_date >= first_day
+    ).all()
+
+    used_comp_offs = db.query(CompOff).filter(
+        CompOff.status == "used",
+        CompOff.used_date >= first_day,
+        CompOff.used_date <= last_day
+    ).all()
+
+    holidays = db.query(Holiday).filter(
+        Holiday.date >= first_day,
+        Holiday.date <= last_day,
+        Holiday.is_active == True
+    ).all()
+
+    preferences = db.query(EmployeePreference).all()
+
+    existing_entries = db.query(RosterEntry).filter(
+        RosterEntry.date >= first_day,
+        RosterEntry.date <= last_day,
+        RosterEntry.status == "scheduled"
+    ).all()
+
+    # 2. Build lookup dictionaries and sets
+    employee_map = {
+        employee.id: employee
+        for employee in employees
+    }
+
+    candidates_by_process = {}
+
+    for assignment in assignments:
+        candidates_by_process.setdefault(
+            assignment.brand_process_id, []
+        ).append(assignment.employee_id)
+
+    weekly_off_map = {}
+
+    for off in weekly_offs:
+        weekly_off_map.setdefault(
+            off.employee_id, set()
+        ).add(off.weekday)
+
+    leave_dates_map = {}
+
+    for leave in approved_leaves:
+        current = max(leave.start_date, first_day)
+        end = min(leave.end_date, last_day)
+
+        while current <= end:
+            leave_dates_map.setdefault(
+                leave.employee_id, set()
+            ).add(current)
+            current += timedelta(days=1)
+
+    comp_off_map = {
+        (comp_off.employee_id, comp_off.used_date)
+        for comp_off in used_comp_offs
+    }
+
+    holiday_dates = {
+        holiday.date for holiday in holidays
+    }
+
+    preference_map = {
+        (preference.employee_id, preference.weekday):
+        preference.preference
+        for preference in preferences
+    }
+
+    # Existing monthly workload and daily assignments
+    workload_map = {}
+    scheduled_employee_dates = set()
+    process_date_counts = {}
+
+    for entry in existing_entries:
+
+        workload_map[entry.employee_id] = (
+            workload_map.get(entry.employee_id, 0) + 1
+        )
+
+        scheduled_employee_dates.add(
+            (entry.employee_id, entry.date)
+        )
+
+        key = (entry.brand_process_id, entry.date)
+
+        process_date_counts[key] = (
+            process_date_counts.get(key, 0) + 1
+        )
 
     total_entries = 0
     shortages = []
+    new_entries = []
 
+    # 3. Generate roster
     for target_date in dates:
+
+        weekday = target_date.weekday()
 
         for brand_process in brand_processes:
 
-                        # Skip days when this process does not operate
-            if target_date.weekday() not in brand_process.operating_days:
+            if weekday not in brand_process.operating_days:
                 continue
 
-            # Check whether this date is a public holiday
-            holiday = db.query(Holiday).filter(
-                Holiday.date == target_date,
-                Holiday.is_active == True
-            ).first()
-
-            # Skip public holidays unless this process operates on them
-            if holiday and not brand_process.works_on_public_holidays:
+            if (
+                target_date in holiday_dates
+                and not brand_process.works_on_public_holidays
+            ):
                 continue
 
-            # Count employees already scheduled for this process and date
-            existing_count = db.query(RosterEntry).filter(
-                RosterEntry.brand_process_id == brand_process.id,
-                RosterEntry.date == target_date,
-                RosterEntry.status == "scheduled"
-            ).count()
+            key = (brand_process.id, target_date)
 
-            # Calculate how many more employees are required
-            required = brand_process.minimum_staff - existing_count
+            existing_count = process_date_counts.get(key, 0)
+
+            required = (
+                brand_process.minimum_staff - existing_count
+            )
 
             if required <= 0:
                 continue
 
-            # Select enough employees to meet minimum staffing
+            candidate_ids = candidates_by_process.get(
+                brand_process.id, []
+            )
+
             for _ in range(required):
 
-                employee = select_employee(
-                    db, brand_process, target_date
-                )
+                available_candidates = []
 
-                if not employee:
+                for employee_id in candidate_ids:
+
+                    employee = employee_map.get(employee_id)
+
+                    if not employee or not employee.is_active:
+                        continue
+
+                    if weekday in weekly_off_map.get(
+                        employee_id, set()
+                    ):
+                        continue
+
+                    if target_date in leave_dates_map.get(
+                        employee_id, set()
+                    ):
+                        continue
+
+                    if (employee_id, target_date) in comp_off_map:
+                        continue
+
+                    if (
+                        employee_id, target_date
+                    ) in scheduled_employee_dates:
+                        continue
+
+                    preference = preference_map.get(
+                        (employee_id, weekday)
+                    )
+
+                    if preference == "prefer":
+                        preference_score = 2
+                    elif preference == "avoid":
+                        preference_score = -2
+                    else:
+                        preference_score = 0
+
+                    workload = workload_map.get(employee_id, 0)
+
+                    available_candidates.append((
+                        employee,
+                        workload,
+                        preference_score
+                    ))
+
+                if not available_candidates:
+
                     shortages.append({
                         "date": target_date,
                         "brand_process_id": brand_process.id,
                         "required": brand_process.minimum_staff,
                         "scheduled": existing_count
                     })
+
                     break
 
+                # Lowest workload first, then highest preference
+                available_candidates.sort(
+                    key=lambda candidate: (
+                        candidate[1],
+                        -candidate[2],
+                        candidate[0].id
+                    )
+                )
+
+                selected_employee = available_candidates[0][0]
+
                 roster_entry = RosterEntry(
-                    employee_id=employee.id,
+                    employee_id=selected_employee.id,
                     brand_process_id=brand_process.id,
                     date=target_date,
                     status="scheduled"
                 )
 
-                db.add(roster_entry)
-                db.flush()
+                new_entries.append(roster_entry)
 
-                total_entries += 1
+                # Update in-memory state immediately
+                workload_map[selected_employee.id] = (
+                    workload_map.get(selected_employee.id, 0) + 1
+                )
+
+                scheduled_employee_dates.add(
+                    (selected_employee.id, target_date)
+                )
+
                 existing_count += 1
+                total_entries += 1
 
-    db.commit()
+            process_date_counts[key] = existing_count
 
-    total_scheduled = db.query(RosterEntry).filter(
-        RosterEntry.date >= dates[0],
-        RosterEntry.date <= dates[-1],
-        RosterEntry.status == "scheduled"
-    ).count()
+    # 4. Insert all new entries together
+    try:
+        if new_entries:
+            db.add_all(new_entries)
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # Existing scheduled entries plus newly generated entries
+    total_scheduled = len(existing_entries) + total_entries
 
     return total_entries, shortages, total_scheduled
+
 
 if __name__ == "__main__":
     db = SessionLocal()
